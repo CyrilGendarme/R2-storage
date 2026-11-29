@@ -1,0 +1,21 @@
+# HTTPS for the S3 API. CADDY_TLS: an e-mail (Let's Encrypt, port 80 reachable from the
+# internet) or "internal" (local CA: tests, private networks).
+{
+	admin off
+}
+
+{$S3_DOMAIN} {
+	tls {$CADDY_TLS}
+	reverse_proxy garage:3900 {
+		# Streamed both ways: large uploads (multipart) and downloads, no buffering
+		flush_interval -1
+		transport http {
+			read_timeout 10m
+			write_timeout 10m
+		}
+	}
+	log {
+		output stdout
+		format console
+	}
+}

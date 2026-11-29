@@ -1,0 +1,155 @@
+#!/bin/bash
+# scripts/r2s <command> [args]: administration of R2-storage (Garage). Run from the project folder.
+#
+#   setup                         first start: the node's layout (CAPACITY of .env), once
+#   status                        cluster, disk, buckets
+#   bucket create <name> [--max-size 500GB] [--max-objects N]
+#   bucket quota <name> [--max-size X] [--max-objects N]   (none: unlimited)
+#   bucket list | bucket info <name> | bucket delete <name>  (refused while not empty)
+#   key create <name>             prints its credentials (the secret: only here, keep it)
+#   key list | key info <name> | key delete <name> | key secret <name>
+#   grant <bucket> <key> [read] [write] [owner]   (default: read write)
+#   revoke <bucket> <key> [read] [write] [owner]  (default: all)
+#   cors <bucket> <origin> [origin...]   browsers of these origins may fetch (GET, HEAD) its objects
+#   engine-env <bucket> <key>     the lines of the engine's .env (django-celery-batch-runner)
+#   backup                        metadata snapshot + data to RESTIC_REPOSITORY (cron: daily)
+#   backups                       the backups (restic snapshots)
+#   health                        the admin API's health check
+set -euo pipefail
+
+cd "$(dirname "$(readlink -f "$0")")/.."
+[ -f .env ] || { echo "No .env: copy .env.example to .env and fill it in" >&2; exit 1; }
+set -a; . ./.env; set +a
+
+garage() { docker compose exec -T -e RUST_LOG=warn garage /garage "$@" </dev/null; }
+fail() { echo "r2s: $*" >&2; exit 2; }
+
+network() {
+  docker inspect r2s-garage -f '{{range $name, $_ := .NetworkSettings.Networks}}{{$name}} {{end}}' | awk '{print $1}'
+}
+
+# An S3 API call with an administration key of r2s (owner of the bucket), through the network
+aws_s3api() {
+  local bucket="$1"; shift
+  garage key info r2s-admin >/dev/null 2>&1 || garage key create r2s-admin >/dev/null
+  garage bucket allow --read --write --owner "$bucket" --key r2s-admin >/dev/null
+  local info; info="$(garage key info r2s-admin --show-secret)"
+  docker run --rm -i --network "$(network)" \
+    -e AWS_ACCESS_KEY_ID="$(awk -F': *' '/^Key ID:/{print $2}' <<<"$info")" \
+    -e AWS_SECRET_ACCESS_KEY="$(awk -F': *' '/^Secret key:/{print $2}' <<<"$info")" \
+    -e AWS_DEFAULT_REGION=garage \
+    amazon/aws-cli:2.27.50 --endpoint-url http://garage:3900 s3api "$@"
+}
+
+size_arg() {  # 500GB -> 500GB (Garage reads K/M/G/T, KiB/MiB/GiB/TiB)
+  [[ "$1" =~ ^[0-9]+(K|M|G|T|KB|MB|GB|TB|KiB|MiB|GiB|TiB)?$ ]] || fail "invalid size $1 (e.g. 500GB)"
+  echo "$1"
+}
+
+cmd="${1:-}"; shift || true
+case "$cmd" in
+  setup)
+    node="$(garage status | awk '/HEALTHY NODES/{f=1; next} f && $1 ~ /^[0-9a-f]+$/ {print $1; exit}')"
+    [ -n "$node" ] || fail "Garage not running (docker compose up -d)"
+    if garage status | grep -q "NO ROLE ASSIGNED"; then
+      version="$(garage layout show | awk '/Current cluster layout version:/{print $NF}')"
+      garage layout assign -z dc1 -c "${CAPACITY:-100G}" "$node" >/dev/null
+      garage layout apply --version "$(( ${version:-0} + 1 ))" >/dev/null
+      echo "Node $node: ${CAPACITY:-100G}, layout applied"
+    else
+      echo "Node $node: layout already set (r2s status)"
+    fi
+    ;;
+  status)
+    garage status
+    echo; df -h "${DATA_DIR:-./storage/data}" | tail -1 | awk '{print "Data disk: " $3 " used, " $4 " free of " $2}'
+    echo; garage bucket list
+    ;;
+  bucket)
+    sub="${1:-}"; shift || true
+    case "$sub" in
+      create)
+        name="${1:?bucket name}"; shift
+        garage bucket create "$name"
+        [ $# -gt 0 ] && "$0" bucket quota "$name" "$@" || true
+        ;;
+      quota)
+        name="${1:?bucket name}"; shift
+        size="none"; objects="none"
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --max-size) size="$(size_arg "$2")"; shift 2 ;;
+            --max-objects) objects="$2"; shift 2 ;;
+            *) fail "unknown option $1" ;;
+          esac
+        done
+        garage bucket set-quotas "$name" --max-size "$size" --max-objects "$objects"
+        ;;
+      list) garage bucket list ;;
+      info) garage bucket info "${1:?bucket name}" ;;
+      delete) garage bucket delete --yes "${1:?bucket name}" ;;
+      *) fail "bucket create | quota | list | info | delete" ;;
+    esac
+    ;;
+  key)
+    sub="${1:-}"; shift || true
+    case "$sub" in
+      create) garage key create "${1:?key name}" >/dev/null; garage key info "$1" --show-secret | grep -E "Key ID|Key name|Secret key" ;;
+      list) garage key list ;;
+      info) garage key info "${1:?key name}" ;;
+      secret) garage key info "${1:?key name}" --show-secret | grep -E "Key ID|Secret key" ;;
+      delete) garage key delete --yes "${1:?key name}" ;;
+      *) fail "key create | list | info | secret | delete" ;;
+    esac
+    ;;
+  grant|revoke)
+    bucket="${1:?bucket}"; key="${2:?key}"; shift 2
+    flags=()
+    for right in "$@"; do
+      case "$right" in read|write|owner) flags+=("--$right") ;; *) fail "rights: read write owner" ;; esac
+    done
+    if [ ${#flags[@]} -eq 0 ]; then
+      [ "$cmd" = grant ] && flags=(--read --write) || flags=(--read --write --owner)
+    fi
+    [ "$cmd" = grant ] && garage bucket allow "${flags[@]}" "$bucket" --key "$key" \
+      || garage bucket deny "${flags[@]}" "$bucket" --key "$key"
+    ;;
+  cors)
+    bucket="${1:?bucket}"; shift
+    [ $# -gt 0 ] || fail "cors <bucket> <origin> [origin...] (e.g. https://app.example.com)"
+    origins="$(printf '"%s",' "$@")"
+    aws_s3api "$bucket" put-bucket-cors --bucket "$bucket" --cors-configuration "{\"CORSRules\": [{
+      \"AllowedOrigins\": [${origins%,}], \"AllowedMethods\": [\"GET\", \"HEAD\"],
+      \"AllowedHeaders\": [\"*\"], \"ExposeHeaders\": [\"Content-Length\", \"Content-Range\", \"Content-Type\", \"ETag\"],
+      \"MaxAgeSeconds\": 3600}]}"
+    echo "CORS of $bucket: GET, HEAD from $*"
+    ;;
+  engine-env)
+    bucket="${1:?bucket}"; key="${2:?key}"
+    info="$(garage key info "$key" --show-secret)"
+    cat <<ENV
+# Platform bucket of the engine (django-celery-batch-runner .env, utils/platform_bucket.py)
+PLATFORM_BUCKET_ENDPOINT=https://${S3_DOMAIN}
+PLATFORM_BUCKET_NAME=$bucket
+PLATFORM_BUCKET_ACCESS_KEY_ID=$(awk -F': *' '/^Key ID:/{print $2}' <<<"$info")
+PLATFORM_BUCKET_SECRET_ACCESS_KEY=$(awk -F': *' '/^Secret key:/{print $2}' <<<"$info")
+PLATFORM_BUCKET_REGION=garage
+ENV
+    ;;
+  backup)
+    [ -n "${RESTIC_PASSWORD:-}" ] || fail "RESTIC_PASSWORD missing in .env"
+    garage meta snapshot --all >/dev/null
+    mkdir -p "${BACKUP_LOCAL_DIR:-./backups}"
+    docker compose run --rm -T backup </dev/null
+    ;;
+  backups)
+    docker compose run --rm -T --entrypoint restic backup snapshots </dev/null
+    ;;
+  health)
+    curl -fsS http://127.0.0.1:3903/health && echo
+    ;;
+  *)
+    sed -n '2,24p' "$0" | sed 's/^# \{0,1\}//'
+    [ -z "$cmd" ] || exit 2
+    ;;
+esac

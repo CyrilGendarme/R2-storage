@@ -1,0 +1,28 @@
+# Garage configuration (https://garagehq.deuxfleurs.fr/documentation/reference-manual/configuration/)
+# Secrets come from the environment (.env): GARAGE_RPC_SECRET, GARAGE_ADMIN_TOKEN,
+# GARAGE_METRICS_TOKEN.
+
+metadata_dir = "/var/lib/garage/meta"
+data_dir = "/var/lib/garage/data"
+# LMDB: the recommended metadata engine (fast); consistent snapshots every 6 hours in
+# meta/snapshots, the ones the backups take (scripts/backup.sh)
+db_engine = "lmdb"
+metadata_auto_snapshot_interval = "6h"
+
+# 1 copy of each object: one node. With 3 nodes (docs/operations.md): 3, each object on every
+# zone, a disk or a node lost without data loss
+replication_factor = 1
+
+rpc_bind_addr = "[::]:3901"
+# Address the other nodes reach this one at (multi-node: this server's address)
+rpc_public_addr = "127.0.0.1:3901"
+
+[s3_api]
+# Region of the signatures: the clients use it (e.g. the engine's PLATFORM_BUCKET_REGION)
+s3_region = "garage"
+api_bind_addr = "[::]:3900"
+# Path-style URLs (https://s3.example.com/<bucket>/<key>): no wildcard domain needed
+root_domain = ".s3.invalid"
+
+[admin]
+api_bind_addr = "[::]:3903"

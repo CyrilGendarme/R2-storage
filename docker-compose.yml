@@ -1,0 +1,78 @@
+# R2-storage: self-hosted S3-compatible object storage (Garage) behind HTTPS (Caddy).
+# Settings: .env (from .env.example). Administration: scripts/r2s. See README.md.
+
+services:
+  # Object store: S3 API on 3900 (behind Caddy), admin API / metrics on 127.0.0.1:3903
+  garage:
+    image: dxflrs/garage:${GARAGE_VERSION:-v2.1.0}
+    container_name: r2s-garage
+    restart: unless-stopped
+    environment:
+      - GARAGE_RPC_SECRET=${GARAGE_RPC_SECRET:?set GARAGE_RPC_SECRET in .env (openssl rand -hex 32)}
+      - GARAGE_ADMIN_TOKEN=${GARAGE_ADMIN_TOKEN:?set GARAGE_ADMIN_TOKEN in .env}
+      - GARAGE_METRICS_TOKEN=${GARAGE_METRICS_TOKEN:?set GARAGE_METRICS_TOKEN in .env}
+    volumes:
+      - ./garage/garage.toml:/etc/garage.toml:ro
+      # Metadata (small, fast disk) and data (large disk): host folders, backed up (scripts/backup.sh)
+      - ${META_DIR:-./storage/meta}:/var/lib/garage/meta
+      - ${DATA_DIR:-./storage/data}:/var/lib/garage/data
+    ports:
+      - "127.0.0.1:3903:3903" # Admin API, /health, /metrics: this machine only
+      # - "3901:3901"         # RPC between nodes: only for a multi-node cluster (docs/operations.md)
+    networks: [storage]
+    healthcheck:
+      test: ["CMD", "/garage", "status"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+
+  # HTTPS in front of the S3 API: certificates from Let's Encrypt (or a local CA: CADDY_TLS=internal)
+  caddy:
+    image: caddy:${CADDY_VERSION:-2.10.2-alpine}
+    container_name: r2s-caddy
+    restart: unless-stopped
+    # Profile "https" (COMPOSE_PROFILES=https in .env): left out on a server whose own nginx
+    # serves the domain (nginx/s3.conf)
+    profiles: ["https"]
+    environment:
+      - S3_DOMAIN=${S3_DOMAIN:?set S3_DOMAIN in .env (e.g. s3.example.com)}
+      - CADDY_TLS=${CADDY_TLS:?set CADDY_TLS in .env (your e-mail for Let's Encrypt, or internal)}
+    volumes:
+      - ./caddy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    ports:
+      - "${PUBLISH_HTTP:-80}:80"
+      - "${PUBLISH_HTTPS:-443}:443"
+    depends_on: [garage]
+    networks: [storage]
+
+  # Backups (on demand / cron: scripts/r2s backup): metadata snapshot + data, with restic
+  backup:
+    image: restic/restic:${RESTIC_VERSION:-0.18.1}
+    container_name: r2s-backup
+    profiles: ["backup"]
+    entrypoint: ["/bin/sh", "/scripts/backup.sh"]
+    environment:
+      - RESTIC_REPOSITORY=${RESTIC_REPOSITORY:-/backups}
+      - RESTIC_PASSWORD=${RESTIC_PASSWORD:-}
+      - AWS_ACCESS_KEY_ID=${BACKUP_ACCESS_KEY_ID:-}
+      - AWS_SECRET_ACCESS_KEY=${BACKUP_SECRET_ACCESS_KEY:-}
+      - KEEP_DAILY=${BACKUP_KEEP_DAILY:-7}
+      - KEEP_WEEKLY=${BACKUP_KEEP_WEEKLY:-4}
+      - KEEP_MONTHLY=${BACKUP_KEEP_MONTHLY:-6}
+    volumes:
+      - ./scripts/backup.sh:/scripts/backup.sh:ro
+      - ${META_DIR:-./storage/meta}:/source/meta:ro
+      - ${DATA_DIR:-./storage/data}:/source/data:ro
+      - ${BACKUP_LOCAL_DIR:-./backups}:/backups
+      - restic_cache:/root/.cache/restic
+    networks: [storage]
+
+volumes:
+  caddy_data: # Certificates: keep it
+  caddy_config:
+  restic_cache:
+
+networks:
+  storage:
