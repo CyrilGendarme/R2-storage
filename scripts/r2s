@@ -34,11 +34,11 @@ aws_s3api() {
   garage key info r2s-admin >/dev/null 2>&1 || garage key create r2s-admin >/dev/null
   garage bucket allow --read --write --owner "$bucket" --key r2s-admin >/dev/null
   local info; info="$(garage key info r2s-admin --show-secret)"
-  docker run --rm -i --network "$(network)" \
+  docker run --rm --network "$(network)" \
     -e AWS_ACCESS_KEY_ID="$(awk -F': *' '/^Key ID:/{print $2}' <<<"$info")" \
     -e AWS_SECRET_ACCESS_KEY="$(awk -F': *' '/^Secret key:/{print $2}' <<<"$info")" \
     -e AWS_DEFAULT_REGION=garage \
-    amazon/aws-cli:2.27.50 --endpoint-url http://garage:3900 s3api "$@"
+    amazon/aws-cli:2.27.50 --endpoint-url http://garage:3900 s3api "$@" </dev/null  # stdin: the caller's
 }
 
 size_arg() {  # 500GB -> 500GB (Garage reads K/M/G/T, KiB/MiB/GiB/TiB)
