@@ -163,7 +163,10 @@ PHP is set in cPanel, the web server is the host's.
    Above it: `413` with `{"error": "Object exceeds the configured size limit."}`, before the
    body is stored.
 2. **PHP** (cPanel → Software → **MultiPHP INI Editor** → Basic Mode, select the storage
-   subdomain's document root):
+   subdomain's document root; on CloudLinux hosts such as o2switch: **Select PHP Version** /
+   "Sélecteur de version PHP" → **Options** tab, which applies to the whole account; or a
+   `.user.ini` file in the document root with lines like `max_execution_time = 0`). With
+   chunked uploads each request carries at most 64 MiB, so the defaults are usually enough:
    - `max_execution_time`: `0` (or e.g. `3600`). `index.php` calls `set_time_limit(0)`, but a
      host can disable that function: set it here too.
    - `max_input_time`: `-1` (or `3600`).
@@ -198,6 +201,9 @@ Measured on o2switch (2026-12-03, default PHP settings): 100 MiB and 500 MiB pas
 (about 13 to 23 MB/s up, 9 MB/s down); 1000 MiB in one request is refused by the web server (`413` HTML
 page, after about 24 s), below the API's 1 GiB default. Hence the chunked uploads: with parts of
 64 MiB, only `max_object_bytes`, the disk and the plan's fair use limit an object's size.
+With chunked uploads (same day, `max_execution_time = 0`, `max_input_time = -1`): 1000 MiB and
+2000 MiB pass both ways (about 22 to 25 MB/s up, 7 to 8 MB/s down: 2000 MiB takes about 5
+minutes to download).
 
 Ask o2switch support for the body size and timeout limits of the account (and whether they can
 be raised for the storage subdomain) before relying on multi-GB files. An upload cut short
