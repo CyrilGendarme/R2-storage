@@ -141,4 +141,36 @@ expect_status 200 "${SIGNED_HEADERS[@]}" "http://127.0.0.1:$PORT/?key=empty-obje
 sign_request GET "$BASE" '' '' '20000101T000000Z'
 expect_status 401 "${SIGNED_HEADERS[@]}" "$BASE"
 
+# Chunked uploads
+UP=0123456789abcdef0123456789abcdef
+CHUNKED="http://127.0.0.1:$PORT/?key=chunked%2Fobject.bin"
+AUTH=(-H "Authorization: Bearer $TOKEN")
+expect_status 400 "${AUTH[@]}" -X PUT --data-binary 'x' "$CHUNKED&upload=not-hex&offset=0"
+expect_status 400 "${AUTH[@]}" -X PUT --data-binary 'x' "$CHUNKED&upload=$UP"
+expect_status 405 "${AUTH[@]}" -X POST "$CHUNKED"
+expect_status 204 "${AUTH[@]}" -X PUT --data-binary 'abc' "$CHUNKED&upload=$UP&offset=0"
+expect_status 409 "${AUTH[@]}" -X PUT --data-binary 'zzz' "$CHUNKED&upload=$UP&offset=9"
+expect_status 204 "${AUTH[@]}" -X PUT --data-binary 'XXXX' "$CHUNKED&upload=$UP&offset=3"
+# The last part sent again (a retry): it replaces what was there
+expect_status 204 "${AUTH[@]}" -X PUT --data-binary 'def' "$CHUNKED&upload=$UP&offset=3"
+expect_status 404 "${AUTH[@]}" "$CHUNKED"
+expect_status 409 "${AUTH[@]}" -X POST "$CHUNKED&upload=$UP&size=7"
+printf '%01020d' 0 > "$WORK/part"
+expect_status 413 "${AUTH[@]}" -X PUT --data-binary "@$WORK/part" "$CHUNKED&upload=$UP&offset=6"
+printf 'ghi' > "$WORK/part"
+sign_request PUT "$CHUNKED&upload=$UP&offset=6" "$WORK/part"
+expect_status 204 "${SIGNED_HEADERS[@]}" -X PUT --data-binary "@$WORK/part" "$CHUNKED&upload=$UP&offset=6"
+sign_request POST "$CHUNKED&upload=$UP&size=9"
+expect_status 201 "${SIGNED_HEADERS[@]}" -X POST "$CHUNKED&upload=$UP&size=9"
+expect_status 200 "${AUTH[@]}" "$CHUNKED"
+printf 'abcdefghi' > "$WORK/expected"
+cmp "$WORK/expected" "$WORK/response"
+expect_status 404 "${AUTH[@]}" -X POST "$CHUNKED&upload=$UP&size=9"
+expect_status 204 "${AUTH[@]}" -X PUT --data-binary 'abc' "$CHUNKED&upload=$UP&offset=0"
+expect_status 204 "${AUTH[@]}" -X DELETE "$CHUNKED&upload=$UP"
+expect_status 404 "${AUTH[@]}" -X POST "$CHUNKED&upload=$UP&size=3"
+expect_status 200 "${AUTH[@]}" "$CHUNKED"
+cmp "$WORK/expected" "$WORK/response"
+[[ -z "$(find "$WORK/storage/.r2s-tmp" -type f)" ]]
+
 echo "cPanel API tests passed."

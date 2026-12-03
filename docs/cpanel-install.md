@@ -9,7 +9,8 @@ as an ordinary PHP website; it does not need Docker, a daemon, or root access.
 
 The PHP service is a private HTTP file API, not an S3-compatible implementation. It supports
 authenticated `PUT`, `GET`, `HEAD`, byte-range `GET`, and `DELETE` for a known object key. It does
-not implement AWS signatures, buckets, listing, multipart uploads, S3 SDKs, or presigned URLs.
+not implement AWS signatures, buckets, listing, S3 multipart uploads, S3 SDKs, or presigned URLs
+(it has its own chunked uploads, see "Large files").
 An app configured with `PLATFORM_BUCKET_*` or boto3 will not connect to it unchanged. The app
 needs a small HTTP API adapter, and its own database should track object keys.
 
@@ -127,6 +128,81 @@ $headers = [
     "X-R2S-Content-SHA256: $bodyHash",
 ];
 ```
+
+## Large files (GB)
+
+The host caps what one request may carry (see the measurements below), so large objects are
+sent in parts and read in byte ranges, each request staying small:
+
+```text
+PUT    /?key=K&upload=ID&offset=N   a part, written at byte N of the upload (N at most the bytes
+                                    received so far; a part sent again replaces it and what
+                                    followed it). 204, X-R2S-Upload-Size: bytes received
+POST   /?key=K&upload=ID&size=S     complete: S must equal the bytes received (409 otherwise);
+                                    the object appears at K at once. 201
+DELETE /?key=K&upload=ID            abort. 204
+GET    /?key=K  + Range: bytes=A-B  a range of the object (206)
+```
+
+`ID`: 32 lowercase hex characters chosen by the client. Signed requests sign each call as usual
+(the part's own SHA-256). Parts are appended to a temporary file outside the web root; an upload
+neither completed nor aborted is removed after a day. `max_object_bytes` applies to the whole
+object. The engine's adapter uses parts of 64 MiB (`HTTP_STORAGE_PART_MB`) above that size.
+
+Memory stays low whatever the size (PHP streams 1 MiB chunks). Four layers can still stop a
+request (a part, a range, or a whole small object); the API is the only one you set in a file,
+PHP is set in cPanel, the web server is the host's.
+
+1. **The API**: `max_object_bytes` in the private `.r2s-config.php` (1 GiB by default). For
+   files of a few GB, e.g. 10 GiB:
+
+   ```php
+   'max_object_bytes' => 10737418240,
+   ```
+
+   Above it: `413` with `{"error": "Object exceeds the configured size limit."}`, before the
+   body is stored.
+2. **PHP** (cPanel → Software → **MultiPHP INI Editor** → Basic Mode, select the storage
+   subdomain's document root):
+   - `max_execution_time`: `0` (or e.g. `3600`). `index.php` calls `set_time_limit(0)`, but a
+     host can disable that function: set it here too.
+   - `max_input_time`: `-1` (or `3600`).
+   - `memory_limit`: leave the default (128M is plenty: nothing is held in memory).
+   - `upload_max_filesize` / `post_max_size`: **not used**. They limit `POST` forms; the API
+     reads `PUT` bodies from `php://input` (checked: a 40 MB `PUT` passes with
+     `post_max_size=8M`). Leave them as they are.
+3. **The web server** (Apache / LiteSpeed, PHP-FPM: the host's settings, not in cPanel):
+   - request body size: Apache 2.4.54+ defaults `LimitRequestBody` to 1 GiB. Where the host
+     allows overriding it, add `LimitRequestBody 0` (unlimited) to the subdomain's `.htaccess`.
+     If every request then fails with `500`, the host forbids it: remove the line and ask
+     support. LiteSpeed has its own maximum request body size.
+   - wall-clock timeouts (PHP-FPM `request_terminate_timeout`, proxy / LiteSpeed timeouts):
+     a transfer longer than them is cut, whatever PHP's own limits. At 10 MB/s, 3 GB takes
+     5 minutes.
+   - ModSecurity: a `403` (the host's HTML error page, not the API's JSON) on large uploads:
+     cPanel → Security → **ModSecurity** for the subdomain, or ask support to whitelist it.
+4. **The hosting plan**: fair use, inodes, bandwidth (see below).
+
+**Find the limit you hit** with a test that uploads growing sizes and stops at the first failure
+(e.g. the engine's large-file test, or `curl -T` of a generated file):
+
+| Symptom | Limit |
+|---|---|
+| `413` with a JSON `error` | `max_object_bytes` |
+| `413` HTML page | web server body size (`LimitRequestBody`, LiteSpeed) |
+| fails after the same duration each time (e.g. ~300 s), any size above it | a wall-clock timeout (PHP or web server) |
+| `403` HTML page | ModSecurity |
+| `500`, the API's error log mentions time | `max_execution_time` |
+
+Measured on o2switch (2026-12-03, default PHP settings): 100 MiB and 500 MiB pass both ways
+(about 13 to 23 MB/s up, 9 MB/s down); 1000 MiB in one request is refused by the web server (`413` HTML
+page, after about 24 s), below the API's 1 GiB default. Hence the chunked uploads: with parts of
+64 MiB, only `max_object_bytes`, the disk and the plan's fair use limit an object's size.
+
+Ask o2switch support for the body size and timeout limits of the account (and whether they can
+be raised for the storage subdomain) before relying on multi-GB files. An upload cut short
+leaves nothing behind (its temporary file is removed); a client using parts sends only the
+failed part again.
 
 ## Limits and operations
 

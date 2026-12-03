@@ -108,6 +108,11 @@ function stream_object(string $path, int $start, int $length): void
     fclose($handle);
 }
 
+// Large objects (GB) take minutes to transfer: no PHP execution time limit (where the host
+// allows it; its web server and PHP-FPM wall-clock timeouts still apply, see
+// docs/cpanel-install.md "Large files").
+@set_time_limit(0);
+
 header('Cache-Control: no-store');
 header('X-Content-Type-Options: nosniff');
 header('Referrer-Policy: no-referrer');
@@ -266,11 +271,159 @@ if (!@chmod($temporaryDir, 0700)) {
     respond(500, 'Temporary upload directory permissions could not be secured.');
 }
 
-if (!in_array($method, ['GET', 'HEAD', 'PUT', 'DELETE'], true)) {
-    header('Allow: GET, HEAD, PUT, DELETE');
+if (!in_array($method, ['GET', 'HEAD', 'PUT', 'POST', 'DELETE'], true)) {
+    header('Allow: GET, HEAD, PUT, POST, DELETE');
     respond(405, 'Method not allowed.');
 }
 $key = object_key($_GET['key'] ?? null);
+
+// Chunked uploads: objects larger than one request may carry (the web server's body limit,
+// its timeouts) are sent in parts appended in order to a temporary file, then moved in place.
+//   PUT    ?key=K&upload=ID&offset=N   a part, written at byte N (N <= bytes received so far:
+//                                      a part sent again replaces it and what followed)
+//   POST   ?key=K&upload=ID&size=S     complete: S must be the bytes received; the object
+//                                      appears at K at once
+//   DELETE ?key=K&upload=ID            abort
+// ID: 32 lowercase hex characters chosen by the client. Uploads left unfinished are removed
+// after a day.
+$uploadId = $_GET['upload'] ?? null;
+if ($uploadId !== null) {
+    if (!is_string($uploadId) || !preg_match('/^[a-f0-9]{32}$/D', $uploadId)) {
+        respond(400, 'Invalid upload id.');
+    }
+    $partialPath = $temporaryDir . DIRECTORY_SEPARATOR . 'multipart-'
+        . hash('sha256', $key . "\n" . $uploadId);
+    clearstatcache(true, $partialPath);
+    if (is_link($partialPath)) {
+        respond(400, 'Invalid upload.');
+    }
+
+    if ($method === 'PUT') {
+        $offsetParam = $_GET['offset'] ?? null;
+        if (!is_string($offsetParam) || !ctype_digit($offsetParam) || strlen($offsetParam) > 18) {
+            respond(400, 'A numeric offset is required.');
+        }
+        $offset = (int) $offsetParam;
+        $contentLength = $_SERVER['CONTENT_LENGTH'] ?? null;
+        if (!is_string($contentLength) || !ctype_digit($contentLength)) {
+            respond(411, 'Content-Length is required for uploads.');
+        }
+        $expectedBytes = (int) $contentLength;
+        if ($expectedBytes > $config['max_object_bytes'] - $offset) {
+            respond(413, 'Object exceeds the configured size limit.');
+        }
+        $receivedBytes = is_file($partialPath) ? filesize($partialPath) : 0;
+        if ($receivedBytes === false) {
+            respond(500, 'Could not read the upload.');
+        }
+        if ($offset > $receivedBytes) {
+            respond(409, 'Upload offset is beyond the data received so far.');
+        }
+        if ($offset === 0) {
+            foreach (glob($temporaryDir . DIRECTORY_SEPARATOR . 'multipart-*') ?: [] as $stale) {
+                if (is_file($stale) && !is_link($stale) && filemtime($stale) < time() - 86400) {
+                    @unlink($stale);
+                }
+            }
+        }
+
+        $input = @fopen('php://input', 'rb');
+        $output = @fopen($partialPath, 'c+b');
+        if ($input === false || $output === false || fseek($output, $offset) !== 0) {
+            if (is_resource($input)) {
+                fclose($input);
+            }
+            if (is_resource($output)) {
+                fclose($output);
+            }
+            respond(500, 'Could not start the upload part.');
+        }
+        @chmod($partialPath, 0600);
+        // A part failing leaves the upload as it was before it
+        $fail = static function (int $status, string $message) use ($input, $output, $offset): never {
+            fclose($input);
+            ftruncate($output, $offset);
+            fclose($output);
+            respond($status, $message);
+        };
+
+        $copiedBytes = 0;
+        $bodyHash = hash_init('sha256');
+        while (!feof($input)) {
+            $chunk = fread($input, min(1024 * 1024, $expectedBytes + 1 - $copiedBytes));
+            if ($chunk === false) {
+                $fail(500, 'Could not read the upload.');
+            }
+            if ($chunk === '') {
+                break;
+            }
+            $copiedBytes += strlen($chunk);
+            if ($copiedBytes > $expectedBytes) {
+                $fail(400, 'Upload size does not match Content-Length.');
+            }
+            hash_update($bodyHash, $chunk);
+            $written = 0;
+            while ($written < strlen($chunk)) {
+                $count = fwrite($output, substr($chunk, $written));
+                if ($count === false || $count === 0) {
+                    $fail(500, 'Could not store the upload part.');
+                }
+                $written += $count;
+            }
+        }
+        if ($copiedBytes !== $expectedBytes) {
+            $fail(400, 'Upload size does not match Content-Length.');
+        }
+        if ($authType === 'key-pair' && !hash_equals(hash_final($bodyHash), $payloadHash)) {
+            $fail(400, 'Upload body does not match its signed digest.');
+        }
+        if (!fflush($output) || !ftruncate($output, $offset + $copiedBytes)) {
+            $fail(500, 'Could not finish the upload part.');
+        }
+        fclose($input);
+        fclose($output);
+        header('X-R2S-Upload-Size: ' . ($offset + $copiedBytes));
+        http_response_code(204);
+        exit;
+    }
+
+    if ($method === 'POST') {
+        $sizeParam = $_GET['size'] ?? null;
+        if (!is_string($sizeParam) || !ctype_digit($sizeParam) || strlen($sizeParam) > 18) {
+            respond(400, 'A numeric size is required.');
+        }
+        if (!is_file($partialPath)) {
+            respond(404, 'Upload not found.');
+        }
+        $receivedBytes = filesize($partialPath);
+        if ($receivedBytes !== (int) $sizeParam) {
+            respond(409, 'Upload size does not match the data received.');
+        }
+        if ($receivedBytes > $config['max_object_bytes']) {
+            respond(413, 'Object exceeds the configured size limit.');
+        }
+        $path = object_path($root, $key, true);
+        if (is_dir($path) || !@rename($partialPath, $path)) {
+            respond(500, 'Could not store the object.');
+        }
+        http_response_code(201);
+        exit;
+    }
+
+    if ($method === 'DELETE') {
+        if (is_file($partialPath) && !@unlink($partialPath)) {
+            respond(500, 'Could not abort the upload.');
+        }
+        http_response_code(204);
+        exit;
+    }
+
+    respond(400, 'An upload id is only for PUT, POST and DELETE.');
+}
+if ($method === 'POST') {
+    header('Allow: GET, HEAD, PUT, DELETE');
+    respond(405, 'POST completes a chunked upload: an upload id is required.');
+}
 $path = object_path($root, $key, $method === 'PUT');
 
 if ($method === 'PUT') {
@@ -285,6 +438,14 @@ if ($method === 'PUT') {
 
     $input = @fopen('php://input', 'rb');
     $temporaryPath = @tempnam($temporaryDir, 'upload-');
+    // An upload cut short (client gone, PHP stopped by a host limit) leaves no partial file
+    if (is_string($temporaryPath)) {
+        register_shutdown_function(static function () use ($temporaryPath): void {
+            if (is_file($temporaryPath)) {
+                @unlink($temporaryPath);
+            }
+        });
+    }
     $output = $temporaryPath === false ? false : @fopen($temporaryPath, 'wb');
     if ($input === false || $output === false) {
         if (is_resource($input)) {
