@@ -37,3 +37,7 @@ platform bucket row to the new endpoint (`storage_buckets`: `endpoint_url`, keys
 - Presigned GET URLs with range requests (the front plays videos straight from the bucket)
 - Multipart uploads (workers upload large outputs in 8 MB parts)
 - A key with read + write on its bucket (`r2s grant`), CORS for the front's origin
+
+The cPanel shared-hosting option in [cpanel-install.md](cpanel-install.md) is not an S3 endpoint
+and cannot replace these settings directly. The engine needs an HTTP storage adapter to use that
+API; otherwise, use this Garage deployment on a VPS or a managed S3-compatible provider.

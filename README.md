@@ -86,6 +86,13 @@ Backups, daily (cron of the server's user, from the project folder):
 
 Operations (firewall, restore, adding servers, upgrades, monitoring): [docs/operations.md](docs/operations.md).
 
+### Restricted cPanel hosting (no Docker)
+
+For a shared cPanel account, the repo also includes a lightweight PHP file API that stores data
+in a private directory in the account. It is **not S3/R2 compatible** and cannot be used directly
+by an S3 SDK or the engine's `PLATFORM_BUCKET_*` settings; the app must call its HTTP API instead.
+Installation, request examples, and limitations: [docs/cpanel-install.md](docs/cpanel-install.md).
+
 ## Limits
 
 - **One server = one copy.** A failed disk loses what was stored since the last backup. For
